@@ -16,6 +16,20 @@
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
 
+// Keycodes safe to carry text symbols: printable-position evdev codes only
+// (digit row, letter rows, punctuation). Chromium/Electron resolve key
+// behavior from the physical position (W3C UI Events DomCode) regardless of
+// the uploaded keymap, so control positions (Esc=1, Backspace=14, Tab=15,
+// Enter=28, LeftCtrl=29, LeftShift=42, ...) must never be used as text
+// slots. Same approach as gamescope src/ime.cpp.
+static const unsigned int allow_keycodes[] = {
+	2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+	30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43,
+	44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+};
+#define WTYPE_MAX_SLOTS ARRAY_SIZE(allow_keycodes)
+
 
 enum wtype_command_type {
 	WTYPE_COMMAND_TEXT = 0,
@@ -67,16 +81,23 @@ struct wtype {
 	struct zwp_virtual_keyboard_manager_v1 *manager;
 	struct zwp_virtual_keyboard_v1 *keyboard;
 
-	// Stores a keycode -> (xkb_keysym_t, wchar_t) mapping
+	// Stores a symbol id -> (xkb_keysym_t, wchar_t) mapping
 	// Beware that this is one-indexed (as zero-keycodes are sometimes
 	// not handled well by clients).
-	// That is, keymap[0] is a (xkb_keysym_t, wchar_t) pair which we can type by sending
-	// the keycode 1.
+	// That is, keymap[0] is a (xkb_keysym_t, wchar_t) pair with symbol id 1.
+	// Symbol ids are NOT keycodes: to type a symbol it must first be
+	// assigned to one of the allowlist slots (see slot_syms below), and the
+	// evdev keycode actually sent is allow_keycodes[slot].
 	// Beware that the wchar_t does not have to be valid (and is 0 in such cases)
 	// This is since some keysyms need not have a unicode representation
 	// (such as the arrow keys and similar)
 	size_t keymap_len;
 	struct keymap_entry *keymap;
+
+	// Which symbol id currently occupies each allowlist slot (0 = free).
+	unsigned int slot_syms[WTYPE_MAX_SLOTS];
+	// Round-robin eviction cursor for slot reuse.
+	size_t next_slot;
 
 	uint32_t mod_status;
 	size_t command_count;
@@ -332,18 +353,41 @@ static void run_mod(struct wtype *wtype, struct wtype_command *cmd)
 }
 
 
+// Returns the evdev keycode to send for the given symbol id, assigning the
+// symbol to an allowlist slot (and re-uploading the keymap) if needed.
+static unsigned int keycode_for_sym(struct wtype *wtype, unsigned int sym)
+{
+	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
+		if (wtype->slot_syms[i] == sym) {
+			return allow_keycodes[i];
+		}
+	}
+
+	// Not mapped: evict a slot round-robin and remap it to this symbol.
+	size_t slot = wtype->next_slot++ % WTYPE_MAX_SLOTS;
+	wtype->slot_syms[slot] = sym;
+	upload_keymap(wtype);
+	// Give slower clients a chance to apply the new keymap before the key
+	// event referencing it arrives.
+	usleep(10000);
+	return allow_keycodes[slot];
+}
+
+
 static void run_key(struct wtype *wtype, struct wtype_command *cmd)
 {
+	unsigned int key_code = keycode_for_sym(wtype, cmd->single_key_code);
 	zwp_virtual_keyboard_v1_key(
-		wtype->keyboard, 0, cmd->single_key_code,
+		wtype->keyboard, 0, key_code,
 		cmd->type == WTYPE_COMMAND_KEY_PRESS ?
 			WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED
 	);
 	wl_display_roundtrip(wtype->display);
 }
 
-static void type_keycode(struct wtype *wtype, unsigned int key_code)
+static void type_keycode(struct wtype *wtype, unsigned int sym)
 {
+	unsigned int key_code = keycode_for_sym(wtype, sym);
 	zwp_virtual_keyboard_v1_key(
 			wtype->keyboard, 0, key_code, WL_KEYBOARD_KEY_STATE_PRESSED
 	);
@@ -398,7 +442,6 @@ static void run_text_stdin(struct wtype *wtype, struct wtype_command *cmd)
 		cmd->key_codes[cmd->key_codes_len++] = key_code;
 
 		if (cmd->key_codes_len == buf_size) {
-			upload_keymap(wtype);
 			for (size_t i = 0; i < cmd->key_codes_len; i++) {
 				type_keycode(wtype, cmd->key_codes[i]);
 				usleep(cmd->delay_ms * 1000);
@@ -408,7 +451,6 @@ static void run_text_stdin(struct wtype *wtype, struct wtype_command *cmd)
 	}
 
 	if (cmd->key_codes_len != 0) {
-		upload_keymap(wtype);
 		for (size_t i = 0; i < cmd->key_codes_len; i++) {
 			type_keycode(wtype, cmd->key_codes[i]);
 			usleep(cmd->delay_ms * 1000);
@@ -465,11 +507,14 @@ static void upload_keymap(struct wtype *wtype)
 		f,
 		"xkb_keycodes \"(unnamed)\" {\n"
 		"minimum = 8;\n"
-		"maximum = %ld;\n",
-		wtype->keymap_len + 8 + 1
+		"maximum = %d;\n",
+		allow_keycodes[WTYPE_MAX_SLOTS - 1] + 8 + 1
 	);
-	for (size_t i = 0; i < wtype->keymap_len; i++) {
-		fprintf(f, "<K%ld> = %ld;\n", i + 1, i + 8 + 1);
+	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
+		if (wtype->slot_syms[i] == 0) {
+			continue;
+		}
+		fprintf(f, "<K%ld> = %d;\n", i + 1, allow_keycodes[i] + 8);
 	}
 	fprintf(f, "};\n");
 
@@ -478,9 +523,12 @@ static void upload_keymap(struct wtype *wtype)
 	fprintf(f, "xkb_compatibility \"(unnamed)\" { include \"complete\" };\n");
 
 	fprintf(f, "xkb_symbols \"(unnamed)\" {\n");
-	for (size_t i = 0; i < wtype->keymap_len; i++) {
+	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
+		if (wtype->slot_syms[i] == 0) {
+			continue;
+		}
 		fprintf(f, "key <K%ld> {[", i + 1);
-		print_keysym_name(wtype->keymap[i].xkb, f);
+		print_keysym_name(wtype->keymap[wtype->slot_syms[i] - 1].xkb, f);
 		fprintf(f, "]};\n");
 	}
 	fprintf(f, "};\n");
@@ -510,6 +558,15 @@ int main(int argc, const char *argv[])
 	memset(&wtype, 0, sizeof(wtype));
 
 	parse_args(&wtype, argc, argv);
+
+	// Pre-assign the first symbols to allowlist slots so that texts with up
+	// to WTYPE_MAX_SLOTS unique symbols are covered by the initial keymap
+	// upload and need no mid-typing re-uploads.
+	for (size_t i = 0; i < wtype.keymap_len && i < WTYPE_MAX_SLOTS; i++) {
+		wtype.slot_syms[i] = i + 1;
+	}
+	wtype.next_slot =
+		wtype.keymap_len < WTYPE_MAX_SLOTS ? wtype.keymap_len : 0;
 
 	wtype.display = wl_display_connect(NULL);
 	if (wtype.display == NULL) {
