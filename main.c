@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <locale.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,8 +97,15 @@ struct wtype {
 
 	// Which symbol id currently occupies each allowlist slot (0 = free).
 	unsigned int slot_syms[WTYPE_MAX_SLOTS];
-	// Round-robin eviction cursor for slot reuse.
-	size_t next_slot;
+	// LRU timestamps for slot eviction, bumped on every slot use.
+	uint64_t slot_last_use[WTYPE_MAX_SLOTS];
+	uint64_t use_counter;
+	// Slots holding keys currently pressed via -P are pinned: evicting one
+	// would make the matching release use a different keycode, leaving the
+	// original key stuck (and autorepeating whatever symbol took the slot).
+	bool slot_pinned[WTYPE_MAX_SLOTS];
+	// Set when slot assignments changed and a keymap upload is pending.
+	bool keymap_dirty;
 
 	uint32_t mod_status;
 	size_t command_count;
@@ -353,32 +361,69 @@ static void run_mod(struct wtype *wtype, struct wtype_command *cmd)
 }
 
 
-// Returns the evdev keycode to send for the given symbol id, assigning the
-// symbol to an allowlist slot (and re-uploading the keymap) if needed.
-static unsigned int keycode_for_sym(struct wtype *wtype, unsigned int sym)
+// Returns the slot already mapped to the given symbol id, or WTYPE_MAX_SLOTS.
+static size_t find_slot_for_sym(struct wtype *wtype, unsigned int sym)
 {
 	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
 		if (wtype->slot_syms[i] == sym) {
-			return allow_keycodes[i];
+			return i;
 		}
 	}
+	return WTYPE_MAX_SLOTS;
+}
 
-	// Not mapped: evict a slot round-robin and remap it to this symbol.
-	size_t slot = wtype->next_slot++ % WTYPE_MAX_SLOTS;
-	wtype->slot_syms[slot] = sym;
+// Assigns the symbol to a free or least-recently-used unpinned slot without
+// uploading the keymap (marks it pending instead). Returns the slot index.
+static size_t assign_slot_for_sym(struct wtype *wtype, unsigned int sym)
+{
+	size_t lru_slot = WTYPE_MAX_SLOTS;
+	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
+		if (wtype->slot_pinned[i]) {
+			continue;
+		}
+		if (lru_slot == WTYPE_MAX_SLOTS
+				|| wtype->slot_last_use[i] < wtype->slot_last_use[lru_slot]) {
+			lru_slot = i;
+		}
+	}
+	if (lru_slot == WTYPE_MAX_SLOTS) {
+		fail("Out of keymap slots (too many keys held at once)");
+	}
+	wtype->slot_syms[lru_slot] = sym;
+	wtype->slot_last_use[lru_slot] = ++wtype->use_counter;
+	wtype->keymap_dirty = true;
+	return lru_slot;
+}
+
+// Returns the slot to send the given symbol id from, assigning the symbol
+// to a slot (and re-uploading the keymap) if needed.
+static size_t slot_for_sym(struct wtype *wtype, unsigned int sym)
+{
+	if (sym == 0) {
+		fail("Internal error: symbol id 0 is not typeable");
+	}
+	size_t slot = find_slot_for_sym(wtype, sym);
+	if (slot != WTYPE_MAX_SLOTS) {
+		wtype->slot_last_use[slot] = ++wtype->use_counter;
+		return slot;
+	}
+
+	slot = assign_slot_for_sym(wtype, sym);
 	upload_keymap(wtype);
 	// Give slower clients a chance to apply the new keymap before the key
 	// event referencing it arrives.
 	usleep(10000);
-	return allow_keycodes[slot];
+	return slot;
 }
 
 
 static void run_key(struct wtype *wtype, struct wtype_command *cmd)
 {
-	unsigned int key_code = keycode_for_sym(wtype, cmd->single_key_code);
+	size_t slot = slot_for_sym(wtype, cmd->single_key_code);
+	// Pin the slot while the key is held (see slot_pinned).
+	wtype->slot_pinned[slot] = cmd->type == WTYPE_COMMAND_KEY_PRESS;
 	zwp_virtual_keyboard_v1_key(
-		wtype->keyboard, 0, key_code,
+		wtype->keyboard, 0, allow_keycodes[slot],
 		cmd->type == WTYPE_COMMAND_KEY_PRESS ?
 			WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED
 	);
@@ -387,7 +432,7 @@ static void run_key(struct wtype *wtype, struct wtype_command *cmd)
 
 static void type_keycode(struct wtype *wtype, unsigned int sym)
 {
-	unsigned int key_code = keycode_for_sym(wtype, sym);
+	unsigned int key_code = allow_keycodes[slot_for_sym(wtype, sym)];
 	zwp_virtual_keyboard_v1_key(
 			wtype->keyboard, 0, key_code, WL_KEYBOARD_KEY_STATE_PRESSED
 	);
@@ -400,12 +445,72 @@ static void type_keycode(struct wtype *wtype, unsigned int sym)
 	usleep(2000);
 }
 
+// Types a batch of symbol ids in chunks whose unique symbols fit into the
+// slots all at once, so that each chunk needs at most one keymap upload
+// instead of one per new symbol.
+static void type_batch(struct wtype *wtype, const unsigned int *syms, size_t len,
+					   unsigned int delay_ms)
+{
+	size_t start = 0;
+	while (start < len) {
+		size_t capacity = 0;
+		for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
+			capacity += wtype->slot_pinned[i] ? 0 : 1;
+		}
+
+		// Grow the chunk while its unique symbols fit into the unpinned
+		// slots all at once. Both assigning a symbol and bumping the LRU
+		// stamp of an already-resident one lift the slot above everything
+		// outside the chunk, so the chunk's assignments can never evict
+		// each other.
+		unsigned int chunk_syms[WTYPE_MAX_SLOTS];
+		size_t chunk_unique = 0;
+		size_t end = start;
+		for (; end < len; end++) {
+			bool counted = false;
+			for (size_t i = 0; i < chunk_unique; i++) {
+				if (chunk_syms[i] == syms[end]) {
+					counted = true;
+					break;
+				}
+			}
+			if (counted) {
+				continue;
+			}
+			size_t slot = find_slot_for_sym(wtype, syms[end]);
+			if (slot != WTYPE_MAX_SLOTS && wtype->slot_pinned[slot]) {
+				continue; // Resident and never evicted
+			}
+			if (chunk_unique == capacity) {
+				break;
+			}
+			if (slot == WTYPE_MAX_SLOTS) {
+				assign_slot_for_sym(wtype, syms[end]);
+			} else {
+				wtype->slot_last_use[slot] = ++wtype->use_counter;
+			}
+			chunk_syms[chunk_unique++] = syms[end];
+		}
+		if (end == start) {
+			// No unpinned slot available; let slot_for_sym report it.
+			end = start + 1;
+		}
+
+		if (wtype->keymap_dirty) {
+			upload_keymap(wtype);
+			usleep(10000);
+		}
+		for (size_t i = start; i < end; i++) {
+			type_keycode(wtype, syms[i]);
+			usleep(delay_ms * 1000);
+		}
+		start = end;
+	}
+}
+
 static void run_text(struct wtype *wtype, struct wtype_command *cmd)
 {
-	for (size_t i = 0; i < cmd->key_codes_len; i++) {
-		type_keycode(wtype, cmd->key_codes[i]);
-		usleep(cmd->delay_ms * 1000);
-	}
+	type_batch(wtype, cmd->key_codes, cmd->key_codes_len, cmd->delay_ms);
 }
 
 static void run_text_stdin(struct wtype *wtype, struct wtype_command *cmd)
@@ -442,19 +547,13 @@ static void run_text_stdin(struct wtype *wtype, struct wtype_command *cmd)
 		cmd->key_codes[cmd->key_codes_len++] = key_code;
 
 		if (cmd->key_codes_len == buf_size) {
-			for (size_t i = 0; i < cmd->key_codes_len; i++) {
-				type_keycode(wtype, cmd->key_codes[i]);
-				usleep(cmd->delay_ms * 1000);
-			}
+			type_batch(wtype, cmd->key_codes, cmd->key_codes_len, cmd->delay_ms);
 			cmd->key_codes_len = 0;
 		}
 	}
 
 	if (cmd->key_codes_len != 0) {
-		for (size_t i = 0; i < cmd->key_codes_len; i++) {
-			type_keycode(wtype, cmd->key_codes[i]);
-			usleep(cmd->delay_ms * 1000);
-		}
+		type_batch(wtype, cmd->key_codes, cmd->key_codes_len, cmd->delay_ms);
 	}
 
 	free(cmd->key_codes);
@@ -503,18 +602,24 @@ static void upload_keymap(struct wtype *wtype)
 
 	fprintf(f, "xkb_keymap {\n");
 
+	unsigned int max_keycode = 0;
+	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
+		if (allow_keycodes[i] > max_keycode) {
+			max_keycode = allow_keycodes[i];
+		}
+	}
 	fprintf(
 		f,
 		"xkb_keycodes \"(unnamed)\" {\n"
 		"minimum = 8;\n"
-		"maximum = %d;\n",
-		allow_keycodes[WTYPE_MAX_SLOTS - 1] + 8 + 1
+		"maximum = %u;\n",
+		max_keycode + 8 + 1
 	);
 	for (size_t i = 0; i < WTYPE_MAX_SLOTS; i++) {
 		if (wtype->slot_syms[i] == 0) {
 			continue;
 		}
-		fprintf(f, "<K%ld> = %d;\n", i + 1, allow_keycodes[i] + 8);
+		fprintf(f, "<K%zu> = %u;\n", i + 1, allow_keycodes[i] + 8);
 	}
 	fprintf(f, "};\n");
 
@@ -527,7 +632,7 @@ static void upload_keymap(struct wtype *wtype)
 		if (wtype->slot_syms[i] == 0) {
 			continue;
 		}
-		fprintf(f, "key <K%ld> {[", i + 1);
+		fprintf(f, "key <K%zu> {[", i + 1);
 		print_keysym_name(wtype->keymap[wtype->slot_syms[i] - 1].xkb, f);
 		fprintf(f, "]};\n");
 	}
@@ -545,6 +650,18 @@ static void upload_keymap(struct wtype *wtype)
 	wl_display_roundtrip(wtype->display);
 
 	fclose(f);
+	wtype->keymap_dirty = false;
+
+	// Compositors may reset the xkb state on a keymap change, dropping
+	// virtually-set modifiers (e.g. wlroots replays only physically held
+	// keys). Restore them so -M state survives mid-typing re-uploads.
+	if (wtype->mod_status != 0) {
+		zwp_virtual_keyboard_v1_modifiers(
+			wtype->keyboard, wtype->mod_status & ~WTYPE_MOD_CAPSLOCK, 0,
+			wtype->mod_status & WTYPE_MOD_CAPSLOCK, 0
+		);
+		wl_display_roundtrip(wtype->display);
+	}
 }
 
 
@@ -564,9 +681,8 @@ int main(int argc, const char *argv[])
 	// upload and need no mid-typing re-uploads.
 	for (size_t i = 0; i < wtype.keymap_len && i < WTYPE_MAX_SLOTS; i++) {
 		wtype.slot_syms[i] = i + 1;
+		wtype.slot_last_use[i] = ++wtype.use_counter;
 	}
-	wtype.next_slot =
-		wtype.keymap_len < WTYPE_MAX_SLOTS ? wtype.keymap_len : 0;
 
 	wtype.display = wl_display_connect(NULL);
 	if (wtype.display == NULL) {
