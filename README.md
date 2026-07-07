@@ -1,6 +1,41 @@
 # wtype
 xdotool type for wayland
 
+> **Fork note.** This is a fork of [atx/wtype](https://github.com/atx/wtype) with a fix for
+> **text input into browsers and browser-based (Electron) apps** — VS Code, Slack, Discord, etc.
+> Upstream `wtype` drops or scrambles characters there because Chromium/Electron resolve keys by
+> physical *position*, not by the uploaded keymap; native Wayland apps are unaffected. The fix
+> restricts synthetic keycodes to a safe printable-row allowlist (with dynamic remapping for long
+> inputs). For Electron targets, also pass a **non-zero inter-key delay** — `-d 1` is enough.
+>
+> Fix lives on branch [`fix/keycode-allowlist`](https://github.com/xilec/wtype/tree/fix/keycode-allowlist).
+
+## Install (this fork)
+
+### Nix (flakes)
+
+```bash
+# Run it directly (note the -d 1 for Electron/Chromium targets)
+nix run github:xilec/wtype/fix/keycode-allowlist -- -d 1 "hello ∇⋅∇ψ"
+
+# Or add it as a flake input and use packages.<system>.default:
+#   inputs.wtype.url = "github:xilec/wtype/fix/keycode-allowlist";
+```
+
+### Debian / Ubuntu (apt)
+
+```bash
+# Build dependencies (wayland-scanner ships in libwayland-bin)
+sudo apt install build-essential meson ninja-build pkg-config \
+                 libwayland-dev libwayland-bin libxkbcommon-dev
+
+git clone -b fix/keycode-allowlist https://github.com/xilec/wtype
+cd wtype
+meson setup build && ninja -C build && sudo ninja -C build install
+
+wtype -d 1 "hello"
+```
+
 [![Packaging status](https://repology.org/badge/vertical-allrepos/wtype.svg)](https://repology.org/project/wtype/versions)
 
 ## Building
